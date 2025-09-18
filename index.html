@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>底轴驱动闸门 · 两种模式计算器</title>
+  <meta name="theme-color" content="#0b1220">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="apple-touch-icon" href="app-icon.png">
+  <script>
+    // 动态生成 manifest 和 service worker
+    (function(){
+      const manifest = {
+        name: "底轴驱动闸门计算器",
+        short_name: "闸门计算",
+        start_url: "./",
+        display: "standalone",
+        background_color: "#0b1220",
+        theme_color: "#0b1220",
+        icons: [
+          { src: "app-icon.png", sizes: "192x192", type: "image/png" },
+          { src: "app-icon.png", sizes: "512x512", type: "image/png" }
+        ]
+      };
+      const manBlob = new Blob([JSON.stringify(manifest)], {type: 'application/manifest+json'});
+      const manUrl = URL.createObjectURL(manBlob);
+      const link = document.createElement('link');
+      link.rel = 'manifest';
+      link.href = manUrl;
+      document.head.appendChild(link);
+
+      if ('serviceWorker' in navigator) {
+        const swCode = `
+          const CACHE = 'gate-app-v1';
+          const ASSETS = [ './' ];
+          self.addEventListener('install', e => {
+            e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)).then(()=>self.skipWaiting()));
+          });
+          self.addEventListener('activate', e => {
+            e.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(k=>k!==CACHE).map(k=>caches.delete(k)))));
+          });
+          self.addEventListener('fetch', e => {
+            const req = e.request;
+            e.respondWith(
+              caches.match(req).then(res => res || fetch(req).then(resp => {
+                const copy = resp.clone();
+                caches.open(CACHE).then(c => { try { c.put(req, copy); } catch(_){} });
+                return resp;
+              }).catch(()=>caches.match('./')))
+            );
+          });
+        `;
+        const swBlob = new Blob([swCode], {type: 'text/javascript'});
+        const swUrl = URL.createObjectURL(swBlob);
+        window.addEventListener('load', ()=> navigator.serviceWorker.register(swUrl));
+      }
+    })();
+  </script>
+  <script>
+    // 固定参数
+    const G = 9.81;
+    const M_COEFF = 0.419;
+    const B_WIDTH = 50.0;
+    const Z_FLOOR_UP = 11.5;
+    const Z_FLOOR_DOWN = 9.75;
+    const Z_AXIS = 10.85;
+    const R_GATE = 4.65;
+
+    function fmt(x,d=3){return isFinite(x)?Number(x).toLocaleString(undefined,{maximumFractionDigits:d}):'--';}
+    const toRad = deg=>deg*Math.PI/180;
+    const toDeg = rad=>rad*180/Math.PI;
+
+    function sigmaSub(r){
+      if(!isFinite(r)||r<=0) return 1;
+      const s = Math.sqrt(Math.max(0,1.23-r*r))-0.127;
+      return Math.min(1,Math.max(0,s));
+    }
+
+    function crestFromAngle(theta){return Z_AXIS+R_GATE*Math.cos(toRad(theta));}
+    function angleFromCrest(zc){
+      const c=(zc-Z_AXIS)/R_GATE;
+      const cc=Math.max(-1,Math.min(1,c));
+      return toDeg(Math.acos(cc));
+    }
+
+    function dischargeSingle(zc,Hup,Hdown){
+      const H=Math.max(Hup-zc,0);
+      if(H<=0) return {Q:0,regime:'无出流',sigma:1,r:0,H};
+      const hz=Math.max(Hdown-zc,0);
+      if(hz<=0){
+        const Q=M_COEFF*B_WIDTH*Math.sqrt(2*G)*Math.pow(H,1.5);
+        return {Q,regime:'自由出流',sigma:1,r:0,H};
+      } else {
+        const r=hz/H; const sigma=sigmaSub(r);
+        const Q=sigma*M_COEFF*B_WIDTH*Math.sqrt(2*G)*Math.pow(H,1.5);
+        return {Q,regime:'淹没出流',sigma,r,H};
+      }
+    }
+
+    function solveCrestForQ(Qtarget,Hup,Hdown){
+      let lo=Math.max(Z_FLOOR_UP,Z_AXIS-R_GATE);
+      let hi=Math.min(Hup-1e-4,Z_AXIS+R_GATE);
+      if(!(hi>lo)) return {ok:false,msg:'几何或水位不允许'};
+      let a=lo,b=hi,mid=a,fm=0;
+      for(let i=0;i<80;i++){
+        mid=0.5*(a+b);
+        fm=dischargeSingle(mid,Hup,Hdown).Q;
+        if(Math.abs(fm-Qtarget)<1e-6*Qtarget) break;
+        if(fm>Qtarget) a=mid; else b=mid;
+      }
+      return {ok:true,zCrest:mid,...dischargeSingle(mid,Hup,Hdown)};
+    }
+
+    function compute(){
+      const mode=document.querySelector('input[name="mode"]:checked').value;
+      const Hup=parseFloat(document.getElementById('Hup').value);
+      const Hdown=parseFloat(document.getElementById('Hdown').value);
+      const N=Math.max(1, parseInt(document.getElementById('Nholes').value)||1);
+      const out=document.getElementById('out');
+      const warn=document.getElementById('warn');
+      out.innerHTML=''; warn.textContent='';
+      if(!(Hup>Z_FLOOR_UP)){warn.textContent='上游水位必须高于闸前底板11.5m';return;}
+
+      if(mode==='m1'){
+        const Qt_total=parseFloat(document.getElementById('Qtarget').value);
+        if(!(Qt_total>0)){warn.textContent='请输入正的目标总流量';return;}
+        const Qt=Qt_total / N;
+        const sol=solveCrestForQ(Qt,Hup,Hdown);
+        if(!sol.ok){warn.textContent='未找到满足条件的解';return;}
+        const theta=angleFromCrest(sol.zCrest);
+        out.innerHTML=`<div class="card"><h3>模式一：目标流量→开度</h3>
+        <div class="grid">
+          <div><span>开孔数量 N</span><b>${N}</b></div>
+          <div><span>目标总流量</span><b>${fmt(Qt_total)} m³/s</b></div>
+          <div><span>单孔目标流量</span><b>${fmt(Qt)} m³/s</b></div>
+          <div><span>工况</span><b>${sol.regime}</b></div>
+          <div><span>修正系数σ</span><b>${fmt(sol.sigma)}</b></div>
+          <div><span>上游超高H</span><b>${fmt(sol.H)} m</b></div>
+          <div><span>闸顶高程</span><b>${fmt(sol.zCrest)} m</b></div>
+          <div><span>开度角θ</span><b>${fmt(theta)}°</b></div>
+        </div></div>`;
+      } else {
+        const theta=parseFloat(document.getElementById('theta').value);
+        if(!(theta>=0&&theta<=120)){warn.textContent='请输入0–120°';return;}
+        const zc=crestFromAngle(theta);
+        const info=dischargeSingle(zc,Hup,Hdown);
+        out.innerHTML=`<div class=\"card\"><h3>模式二：开度→流量</h3>
+        <div class=\"grid\">
+          <div><span>开度角θ</span><b>${fmt(theta)}°</b></div>
+          <div><span>闸顶高程</span><b>${fmt(zc)} m</b></div>
+          <div><span>工况</span><b>${info.regime}</b></div>
+          <div><span>修正系数σ</span><b>${fmt(info.sigma)}</b></div>
+          <div><span>上游超高H</span><b>${fmt(info.H)} m</b></div>
+          <div><span>单孔流量Q₁</span><b>${fmt(info.Q)} m³/s</b></div>
+          <div><span>开孔数量 N</span><b>${N}</b></div>
+          <div><span>总流量Q = N·Q₁</span><b>${fmt(info.Q*N)} m³/s</b></div>
+        </div></div>`;
+      }
+    }
+
+    window.addEventListener('DOMContentLoaded',()=>{
+      document.querySelectorAll('input').forEach(el=>{
+        el.addEventListener('input',compute);
+        el.addEventListener('change',compute);
+      });
+      compute();
+    });
+  </script>
+  <style>
+    :root{ --bg:#0b1220; --card:#111a2a; --muted:#a4b1c2; --accent:#4cc9f0; --text:#e8eef7; }
+    html,body{ background:var(--bg); color:var(--text); font:16px/1.5 sans-serif; margin:0; min-height:100dvh; }
+    header{ padding:24px 20px 8px; }
+    h1{ margin:0 0 6px; font-weight:700; font-size:20px; }
+    .wrap{ max-width:900px; margin:0 auto; padding:0 20px 28px; }
+    .panel{ background:var(--card); border:1px solid #1e2a40; border-radius:16px; padding:16px; margin-bottom:12px; }
+    label{ display:block; font-size:12px; color:var(--muted); margin-bottom:6px; }
+    input{ width:100%; background:#0b1422; color:var(--text); border:1px solid #20314d; border-radius:12px; padding:8px; }
+    input:focus{ border-color:var(--accent); outline:none; }
+    .grid{ display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+    .grid div{ background:#0b1422; border:1px solid #20314d; border-radius:12px; padding:10px; }
+    .grid span{ color:var(--muted); font-size:12px; }
+    .grid b{ font-size:18px; }
+    .card{ margin-top:12px; }
+    #warn{ color:#ffd166; margin-top:8px; }
+    .pill{ display:inline-block; margin-right:8px; padding:8px 12px; border:1px solid #20314d; border-radius:20px; cursor:pointer; }
+  </style>
+</head>
+<body>
+  <header class="wrap">
+    <h1>底轴驱动闸门 · 两种模式计算器</h1>
+  </header>
+  <main class="wrap">
+    <section class="panel">
+      <h2>输入</h2>
+      <label class="pill"><input type="radio" name="mode" value="m1" checked> 模式一：目标流量→开度</label>
+      <label class="pill"><input type="radio" name="mode" value="m2"> 模式二：开度→流量</label>
+      <div class="grid">
+        <div>
+          <label>上游水位H<sub>up</sub>(m)</label>
+          <input id="Hup" type="number" step="0.01" inputmode="decimal" placeholder="25.0" />
+        </div>
+        <div>
+          <label>下游水位H<sub>down</sub>(m)</label>
+          <input id="Hdown" type="number" step="0.01" inputmode="decimal" placeholder="18.0" />
+        </div>
+        <div>
+          <label>开孔数量 N(孔)</label>
+          <input id="Nholes" type="number" step="1" min="1" value="1" inputmode="numeric" />
+        </div>
+        <div id="rowQ">
+          <label>目标总流量Q(m³/s)</label>
+          <input id="Qtarget" type="number" step="0.01" inputmode="decimal" placeholder="500" />
+        </div>
+        <div id="rowTheta">
+          <label>开度角θ(°)</label>
+          <input id="theta" type="number" step="0.1" inputmode="decimal" placeholder="0–120" />
+        </div>
+      </div>
+      <p id="warn"></p>
+    </section>
+    <section class="panel"><div id="out"></div></section>
+  </main>
+  <footer class="wrap" style="font-size:12px;color:#999;">固定参数: m=0.419, B=50m, 闸前底板=11.5m, 闸后底板=9.75m, 闸轴=10.85m, 半径=4.65m, g=9.81m/s²。</footer>
+  <script>
+    document.addEventListener('change',e=>{
+      if(e.target&&e.target.name==='mode'){
+        const m=document.querySelector('input[name="mode"]:checked').value;
+        document.getElementById('rowQ').style.display=(m==='m1')?'block':'none';
+        document.getElementById('rowTheta').style.display=(m==='m2')?'block':'none';
+      }
+    });
+  </script>
+</body>
+</html>
